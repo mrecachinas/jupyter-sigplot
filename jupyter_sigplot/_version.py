@@ -1,5 +1,4 @@
-#!/usr/bin/env python
-version_info = (0, 2, 0, 'final', 0)
+version_info = (1, 0, 0, 'final', 0)
 
 _specifier_ = {
     'alpha': 'a',

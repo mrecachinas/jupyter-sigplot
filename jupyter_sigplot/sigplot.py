@@ -1,56 +1,32 @@
-#!/usr/bin/env python
-from __future__ import (
-    absolute_import,
-    print_function,
-    unicode_literals,
-)
-
 import errno
 import os
-import sys
+import pathlib
 
-import ipywidgets as widgets
+import anywidget
 import numpy as np
 import requests
-from traitlets import (
-    Unicode,
-    Bool,
-    Dict,
-    Float,
-)
-
-from ._version import __version__ as version_string
-
+import traitlets
 from IPython.display import display
 
-_py3k = sys.version_info[0] == 3
-if _py3k:
-    StringType = (str, bytes)
-else:
-    StringType = (basestring,)
 
+class Plot(anywidget.AnyWidget):
+    """Jupyter widget wrapping the SigPlot plotting library."""
 
-class Plot(widgets.DOMWidget):
-    """Name and version information required by widgets"""
-    _view_module_version = Unicode(version_string)
-    _view_name = Unicode('SigPlotView').tag(sync=True)
-    _model_name = Unicode('SigPlotModel').tag(sync=True)
-    _view_module = Unicode('jupyter_sigplot').tag(sync=True)
-    _model_module = Unicode('jupyter_sigplot').tag(sync=True)
+    _esm = pathlib.Path(__file__).parent / "static" / "widget.js"
+    _css = """
+    .jupyter-sigplot-widget {
+        width: 100%;
+        min-height: 350px;
+    }
+    """
 
-    """The command and arguments that will get sent"""
-    command_and_arguments = Dict().tag(sync=True)
+    command_and_arguments = traitlets.Dict().tag(sync=True)
+    href_data = traitlets.Bytes(b"").tag(sync=True)
+    plot_options = traitlets.Dict().tag(sync=True)
+    progress = traitlets.Float().tag(sync=True)
+    done = traitlets.Bool(False).tag(sync=True)
+    _screenshot = traitlets.Bytes(b"").tag(sync=True)
 
-    """The plot_options dictionary in the JS
-    sigplot.Plot(dom_element, plot_options)"""
-    plot_options = Dict().tag(sync=True)
-
-    """Progress information for the client"""
-    progress = Float().tag(sync=True)
-    done = Bool(False).tag(sync=True)
-
-    """Sequence of callables used by ``_prepare_file_input``
-    to resolve relative pathnames"""
     path_resolvers = []
 
     def __init__(self, *args, **kwargs):
@@ -75,6 +51,12 @@ class Plot(widgets.DOMWidget):
         self.plot_options = kwargs
 
         display(self)
+
+    def _repr_mimebundle_(self, **kwargs):
+        data = super()._repr_mimebundle_(**kwargs)
+        if self._screenshot:
+            data["image/png"] = self._screenshot
+        return data
 
     def __getattr__(self, attr):
         """Enables a "thin-wrapper" around sigplot.Plot (JS)
@@ -152,8 +134,6 @@ class Plot(widgets.DOMWidget):
                 "arguments": arguments,
             })
         elif command == 'overlay_href':
-            # we still need to download the hrefs locally
-            # to avoid CORS
             href = arguments[0]
             href_list = _prepare_href_input(
                 href,
@@ -162,15 +142,19 @@ class Plot(widgets.DOMWidget):
                 self.path_resolvers
             )
             for href in href_list:
-                arguments[0] = href
+                # Read the file contents and send as binary data
+                # so the JS side can create a Blob URL. This avoids
+                # depending on the Jupyter server's file-serving paths.
+                with open(href, 'rb') as f:
+                    file_bytes = f.read()
 
-                # cause the sync to happen
-                # TODO: Figure out why the list comp works
-                #       but passing `arguments` doesn't;
-                #       perhaps it's an addressing issue?
+                # Determine filename for sigplot header detection
+                filename = os.path.basename(href)
+
+                self.href_data = file_bytes
                 self.sync_command_and_arguments({
-                    "command": command,
-                    "arguments": [arg for arg in arguments],
+                    "command": "overlay_href",
+                    "arguments": [filename] + list(arguments[1:]),
                 })
         else:
             # cause the sync to happen
@@ -244,11 +228,11 @@ def _local_name_for_href(url, local_dir):
     # This function has no side effects, unlike its primary caller,
     # _prepare_http_input . The goal is to make testing easier.
 
-    if not isinstance(url, StringType):
+    if not isinstance(url, (str, bytes)):
         raise TypeError("url must be of type str (%r has type %s)" %
                         (url, type(url)))
 
-    if not isinstance(local_dir, StringType):
+    if not isinstance(local_dir, (str, bytes)):
         raise TypeError("local_dir must be of type str (%r has type %s)" %
                         (local_dir, type(local_dir)))
 
@@ -366,11 +350,11 @@ def _local_name_for_file(file_path, local_dir):
     .. note:: Different ``fname`` values may map to the same local path
     .. note:: Expects arguments to already be unraveled.
     """
-    if not isinstance(file_path, StringType):
+    if not isinstance(file_path, (str, bytes)):
         raise TypeError("fpath must be of type str (%r has type %s)" %
                         (file_path, type(file_path)))
 
-    if not isinstance(local_dir, StringType):
+    if not isinstance(local_dir, (str, bytes)):
         raise TypeError("local_dir must be of type str (%r has type %s)" %
                         (local_dir, type(local_dir)))
 

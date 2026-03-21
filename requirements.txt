@@ -1,5 +1,0 @@
-ipython
-notebook
-numpy
-requests
-ipywidgets

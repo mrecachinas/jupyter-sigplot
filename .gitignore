@@ -2,8 +2,9 @@
 # Python
 ###############
 
-# Compiled javascript
-jupyter_sigplot/static/
+# Compiled javascript (tracked: jupyter_sigplot/static/widget.js)
+jupyter_sigplot/static/*
+!jupyter_sigplot/static/widget.js
 
 # OS X
 .DS_Store

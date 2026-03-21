@@ -1,12 +1,8 @@
-#!/usr/bin/env python
 import os
 
 import numpy as np
 import pytest
-from mock import patch
-from IPython.testing.globalipapp import get_ipython
-
-ip = get_ipython()
+from unittest.mock import patch
 
 from jupyter_sigplot.sigplot import Plot  # noqa: E402
 from testutil import EnvironmentVariable  # noqa: E402
@@ -121,8 +117,12 @@ def test_overlay_array_numpy_bad_dtype():
         plot.overlay_array(lst)
 
 
+@patch('builtins.open', create=True)
 @patch('jupyter_sigplot.sigplot.Plot.sync_command_and_arguments')
-def test_overlay_href(traitlet_set_mock):
+def test_overlay_href(traitlet_set_mock, open_mock):
+    import io
+    open_mock.return_value.__enter__ = lambda s: io.BytesIO(b'\x00\x01')
+    open_mock.return_value.__exit__ = lambda s, *a: None
     plot = Plot()
     plot.overlay_href('bar|baz')
     assert traitlet_set_mock.call_count == 2
@@ -378,36 +378,43 @@ def test_prepare_file_input_resolver(unravel_path_mock):
 
 def test_instance_level_resolver():
     from jupyter_sigplot.sigplot import Plot
+    import tempfile, os
 
-    def to_foo(_):
-        return 'foo'
-
-    # If a single path resolver makes it all the way through the prepare step,
-    # we assume that other tests ensure more complicated cases do, too.
+    def to_tmpfile(path):
+        # Create a real temp file so open() works
+        tmp = os.path.join(tempfile.gettempdir(), 'sigplot_test.tmp')
+        with open(tmp, 'wb') as f:
+            f.write(b'\x00\x01')
+        return tmp
 
     # Resolver specified in constructor
-    p = Plot(path_resolvers=[to_foo])
+    p = Plot(path_resolvers=[to_tmpfile])
     p.overlay_href('baz')
-    assert p.path_resolvers == [to_foo]
-    assert p.command_and_arguments == {
-        'command': 'overlay_href',
-        'arguments': ['foo']
-    }
+    assert p.path_resolvers == [to_tmpfile]
+    assert p.command_and_arguments['command'] == 'overlay_href'
+    assert p.command_and_arguments['arguments'][0] == 'sigplot_test.tmp'
+    assert p.href_data == b'\x00\x01'
 
     # Resolver specified after construction
     p = Plot()
-    p.path_resolvers = [to_foo]
+    p.path_resolvers = [to_tmpfile]
     p.overlay_href('quux')
-    assert p.path_resolvers == [to_foo]
-    assert p.command_and_arguments == {
-        'command': 'overlay_href',
-        'arguments': ['foo']
-    }
+    assert p.path_resolvers == [to_tmpfile]
+    assert p.command_and_arguments['command'] == 'overlay_href'
+    assert p.command_and_arguments['arguments'][0] == 'sigplot_test.tmp'
+
+    # Cleanup
+    os.remove(os.path.join(tempfile.gettempdir(), 'sigplot_test.tmp'))
 
 
+@patch('builtins.open', create=True)
 @patch('jupyter_sigplot.sigplot.Plot.sync_command_and_arguments')
-def test_class_level_resolver(traitlet_set_mock):
+def test_class_level_resolver(traitlet_set_mock, open_mock):
     from jupyter_sigplot.sigplot import Plot
+    import io
+
+    open_mock.return_value.__enter__ = lambda s: io.BytesIO(b'\x00\x01')
+    open_mock.return_value.__exit__ = lambda s, *a: None
 
     def to_foo(_):
         return 'foo'

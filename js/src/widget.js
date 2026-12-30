@@ -57,14 +57,16 @@ function run(plot, model, { command, arguments: args, data, name }) {
 }
 
 /**
- * Makes a key do one thing: something to the plot if that has the focus, which
- * it gets by being clicked, or otherwise something to the notebook.
+ * Makes a key or the mouse wheel do one thing: something to the plot if that
+ * has the focus, which it gets by being clicked, or otherwise something to the
+ * notebook.
  *
  * SigPlot itself goes by whether the pointer is over the plot, wherever the
  * keys are meant to go. Typing in a cell can change the plot, and pressing "m"
- * for SigPlot's menu also has Jupyter turn the cell into Markdown.
+ * for SigPlot's menu also has Jupyter turn the cell into Markdown. It also
+ * keeps the notebook from being scrolled, even if it has no use for the wheel.
  */
-function shareKeyboard(plot, container, signal) {
+function shareInput(plot, container, signal) {
   const hasShortcuts = Boolean(plot.onkeypress); // See SigPlot's nokeypress
 
   const goByFocus = (target, property, type) => {
@@ -85,6 +87,18 @@ function shareKeyboard(plot, container, signal) {
   };
   goByFocus(plot, "onkeypress", "keypress");
   goByFocus(plot._Mx, "onkeydown", "keydown");
+
+  const { wheelHandler } = plot;
+  window.removeEventListener("wheel", wheelHandler);
+  plot.wheelHandler = null; // So that SigPlot doesn't add it again
+  container.addEventListener(
+    "wheel",
+    (event) => {
+      const isTaken = container.matches(":focus-within") && !plot._Mx.prompt;
+      if (isTaken) wheelHandler(event);
+    },
+    { signal, passive: false },
+  );
 
   container.tabIndex = 0;
   const takeFocus = () => container.focus({ preventScroll: true });
@@ -163,7 +177,7 @@ function render({ model, el }) {
 
   const options = structuredClone(model.get("plot_options"));
   const plot = new sigplot.Plot(container, options);
-  shareKeyboard(plot, container, signal);
+  shareInput(plot, container, signal);
   takeSnapshots(model, el, plot, signal);
 
   const report = ({ command, name }, error) => {

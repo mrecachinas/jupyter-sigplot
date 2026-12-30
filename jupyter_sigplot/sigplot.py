@@ -90,8 +90,9 @@ class Plot(anywidget.AnyWidget):
             if name in kwargs
         }
         # Widgets are blank without a kernel, so for the sake of saved and
-        # exported notebooks, follow the plot with a snapshot of it. Views hide
-        # the snapshot for as long as they are there to be seen themselves.
+        # exported notebooks, follow the plot with a snapshot of it. Each hides
+        # the other: views do so for as long as they are there to be seen, and
+        # otherwise the snapshot hides the error that Jupyter shows instead.
         has_kernel = getattr(get_ipython(), 'kernel', None) is not None
 
         # Whatever's left is meant for sigplot.js's ``sigplot.Plot``
@@ -109,9 +110,18 @@ class Plot(anywidget.AnyWidget):
         if content.get('type') != 'snapshot':
             return
         png = base64.b64encode(buffers[0]).decode()
+        # Whatever JupyterLab, or the classic Notebook, has put in place of the
+        # view just before this, unless that says why there isn't one
+        missing_view = (
+            ':is(.jp-OutputArea-child:has(> .jupyter-widgets),'
+            ' .output_area:has(> .jupyter-widgets-view))'
+            f':has(+ * #{self._snapshot_id})'
+            ':not(:has(.jupyter-sigplot, .jupyter-widgets-error-widget))'
+        )
         self._snapshot.update({
             'image/png': png,
-            'text/html': f'<img id="{self._snapshot_id}" alt="SigPlot plot"'
+            'text/html': f'<style>{missing_view} {{ display: none; }}</style>'
+                         f'<img id="{self._snapshot_id}" alt="SigPlot plot"'
                          f' src="data:image/png;base64,{png}">',
         }, raw=True)
 
@@ -318,7 +328,7 @@ class Plot(anywidget.AnyWidget):
         self._commands = [*self._commands, entry]
 
 
-# End of class SigPlot
+# End of class Plot
 ###########################################################################
 
 
@@ -447,6 +457,10 @@ def _download(url, local_dir, report_progress):
             if total_size:
                 # A compressed response can be larger than it said it was
                 report_progress(min(len(contents) / total_size, 1.0))
+        # Before version 2, urllib3 leaves this for us to notice
+        is_compressed = 'content-encoding' in response.headers
+        if len(contents) < total_size and not is_compressed:
+            raise requests.ConnectionError('%s was cut short' % url)
 
     _require_dir(local_dir)
     local_fname = _local_name_for_href(url, local_dir)
@@ -516,7 +530,7 @@ def _split_inputs(orig_inputs):
     :rtype: list(str)
 
     :Example:
-    >>> from sigplot import _split_inputs
+    >>> from jupyter_sigplot.sigplot import _split_inputs
     >>> _split_inputs('foo|bar')
     ['foo', 'bar']
     """

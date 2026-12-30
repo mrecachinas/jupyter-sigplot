@@ -141,6 +141,7 @@ class Jupyter:
                     **os.environ,
                     "IPYTHONDIR": str(directory / "ipython"),
                     "JUPYTER_CONFIG_DIR": str(directory / "config"),
+                    "JUPYTER_DATA_DIR": str(directory / "data"),
                     "JUPYTER_RUNTIME_DIR": str(directory / "runtime"),
                     "JUPYTERLAB_SETTINGS_DIR": str(directory / "settings"),
                     "JUPYTERLAB_WORKSPACES_DIR": str(directory / "workspaces"),
@@ -176,24 +177,28 @@ class Jupyter:
 
 
 class Notebook:
-    """A new notebook, open in the browser, that has ``np`` and ``Plot``."""
+    """A notebook, open in the browser.
 
-    def __init__(self, browser, jupyter):
+    Without any ``content``, it's a new one that has ``np`` and ``Plot``.
+    """
+
+    def __init__(self, browser, jupyter, content=None):
         self.browser = browser
         self.jupyter = jupyter
         self.path = jupyter.notebook_dir / f"{secrets.token_hex(4)}.ipynb"
         nbformat.write(
-            nbformat.v4.new_notebook(
+            content or nbformat.v4.new_notebook(
                 metadata={"kernelspec": {"name": "python3",
                                          "display_name": "Python 3"}}
             ),
             self.path,
         )
         self.load()
-        self.run("""
-            import numpy as np
-            from jupyter_sigplot import Plot
-        """)
+        if content is None:
+            self.run("""
+                import numpy as np
+                from jupyter_sigplot import Plot
+            """)
 
     def load(self):
         """Load the page or, if it is already open, reload it."""
@@ -277,8 +282,12 @@ class Notebook:
         self.command("docmanager:save")
         return nbformat.read(self.path, as_version=4)
 
+    def shut_down(self):
+        """Stop the kernel."""
+        for session in json.load(self.jupyter.request("/api/sessions")):
+            self.jupyter.request(f"/api/sessions/{session['id']}", "DELETE")
+
     def close(self):
         errors = self.browser.execute_script("return widgetErrors")
         assert not errors, errors
-        for session in json.load(self.jupyter.request("/api/sessions")):
-            self.jupyter.request(f"/api/sessions/{session['id']}", "DELETE")
+        self.shut_down()

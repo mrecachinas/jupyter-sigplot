@@ -7,9 +7,12 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 
+import nbformat
 import pytest
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.actions.wheel_input import ScrollOrigin
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
@@ -17,7 +20,7 @@ from browserutil import Jupyter, Notebook, start_chrome, wait_until
 
 pytestmark = pytest.mark.browser
 
-DATA = pathlib.Path(__file__).parents[1] / "example" / "data"
+EXAMPLE = pathlib.Path(__file__).parents[1] / "example"
 
 # What SciPy saves for {"x": [1, 2, 3]}, without compression
 MAT_FILE = b"MATLAB 5.0 MAT-file".ljust(124) + base64.b64decode(
@@ -29,7 +32,7 @@ MAT_FILE = b"MATLAB 5.0 MAT-file".ljust(124) + base64.b64decode(
 @pytest.fixture(scope="session", params=["lab"])
 def jupyter(request, tmp_path_factory):
     server = Jupyter(request.param, tmp_path_factory.mktemp("jupyter"))
-    shutil.copytree(DATA, server.notebook_dir / "data")
+    shutil.copytree(EXAMPLE / "data", server.notebook_dir / "data")
     yield server
     server.stop()
 
@@ -46,6 +49,15 @@ def notebook(browser, jupyter):
     new = Notebook(browser, jupyter)
     yield new
     new.close()
+
+
+def pictures_in(notebook):
+    return [
+        output.data["image/png"]
+        for cell in notebook.cells
+        for output in cell.get("outputs", [])
+        if "image/png" in output.get("data", {})
+    ]
 
 
 ###########################################################################
@@ -257,6 +269,47 @@ def test_keys_the_plot_does_not_use_still_reach_the_notebook(plotted):
     assert plotted.active_cell() == before - 1
 
 
+@both_apps
+def test_wheel_scrolls_the_notebook_until_a_plot_is_clicked(plotted):
+    plotted.run("""
+        plot.change_settings({"wheelZoom": True, "ymin": 1.5, "ymax": 2.5})
+        print("\\n" * 100)
+    """)
+    canvas = plotted.canvas()
+    text = plotted.browser.find_element(By.CSS_SELECTOR, ".jp-RenderedText")
+    plotted.browser.execute_script(
+        "arguments[0].scrollIntoView({ block: 'center' })", canvas
+    )
+
+    def turn_wheel(over):
+        """Did that scroll the notebook, and did it zoom the plot?"""
+        def state():
+            return plotted.browser.execute_script("""
+                const { top } = arguments[0].getBoundingClientRect();
+                const { level, stk } = shownPlots()[0]._Mx;
+                return [top, stk[level].ymax];
+            """, canvas)
+
+        # Not in one go, as they would happen at the same time
+        ActionChains(plotted.browser).move_to_element(over).perform()
+        before = state()
+        ActionChains(plotted.browser).scroll_from_origin(
+            ScrollOrigin.from_element(over), 0, 100
+        ).perform()
+        time.sleep(0.5)
+        return [now != then for now, then in zip(state(), before)]
+
+    assert turn_wheel(canvas) == [True, False]
+    ActionChains(plotted.browser).click(canvas).perform()
+    assert turn_wheel(canvas) == [False, True]
+    assert turn_wheel(text) == [True, False]
+    # Answer a prompt, under "Scaling", as SigPlot stops listening meanwhile
+    ActionChains(plotted.browser).send_keys(
+        "m", "sc", "p", Keys.ENTER, Keys.ENTER, Keys.ENTER
+    ).perform()
+    assert turn_wheel(canvas) == [False, True]
+
+
 def test_drag_zooms_and_right_click_unzooms(plotted):
     def zoom_level():
         return plotted.browser.execute_script(
@@ -323,30 +376,62 @@ def test_rerunning_a_cell_cleans_up_the_old_plot(notebook, in_use):
     assert old == [0, 0, 0]
 
 
+def picture(notebook):
+    return notebook.browser.find_element(
+        By.CSS_SELECTOR, "[alt='SigPlot plot']"
+    )
+
+
+def save_with_picture(notebook):
+    return wait_until(
+        lambda: pictures_in(notebook.save()), "no picture was saved"
+    )
+
+
 def test_saved_notebook_has_a_picture_of_the_plot(plotted):
-    def saved():
-        return [
-            output.data["image/png"]
-            for cell in plotted.save().cells
-            for output in cell.get("outputs", [])
-            if "image/png" in output.get("data", {})
-        ]
-
-    def picture():
-        return plotted.browser.find_element(
-            By.CSS_SELECTOR, "[alt='SigPlot plot']"
-        )
-
-    first = wait_until(saved, "no picture was saved with the notebook")
+    first = save_with_picture(plotted)
     plotted.run("plot.overlay_array([3, 2, 1])")
-    wait_until(lambda: saved() != first, "the picture is out of date")
+    wait_until(
+        lambda: pictures_in(plotted.save()) != first,
+        "the picture is out of date",
+    )
     # There's no need for it while the plot itself is there
-    assert not picture().is_displayed()
+    assert not picture(plotted).is_displayed()
 
     subprocess.run(
         [sys.executable, "-m", "nbconvert", "--to", "html", plotted.path],
         check=True,
     )
     plotted.browser.get(plotted.path.with_suffix(".html").as_uri())
-    assert picture().is_displayed()
-    assert int(picture().get_property("naturalHeight")) == 350
+    assert picture(plotted).is_displayed()
+    assert int(picture(plotted).get_property("naturalHeight")) == 350
+
+
+@both_apps
+def test_reopened_notebook_only_shows_the_picture(plotted):
+    save_with_picture(plotted)
+    plotted.shut_down()
+    plotted.load()
+    [error] = wait_until(
+        lambda: plotted.browser.find_elements(
+            By.CSS_SELECTOR, ".jp-OutputArea-output.jupyter-widgets"
+        ),
+        "Jupyter has nothing to say about the plot having gone",
+    )
+    assert error.get_property("textContent")
+    assert not error.is_displayed()
+    assert picture(plotted).is_displayed()
+
+
+def test_picture_is_shown_to_other_people(plotted):
+    """Jupyter doesn't trust the HTML in notebooks that you didn't run"""
+    save_with_picture(plotted)
+    plotted.shut_down()
+    notebook = nbformat.read(plotted.path, as_version=4)
+    notebook.metadata["from"] = "somebody else"
+    nbformat.write(notebook, plotted.path)
+    plotted.load()
+    assert picture(plotted).is_displayed()
+    assert int(picture(plotted).get_property("naturalHeight")) == 350
+    outputs = plotted.browser.find_element(By.CSS_SELECTOR, ".jp-Notebook")
+    assert "display:" not in outputs.text  # Our CSS

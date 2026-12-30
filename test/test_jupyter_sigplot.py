@@ -1,4 +1,5 @@
 import base64
+import gzip
 import http.server
 import os
 import pathlib
@@ -10,6 +11,7 @@ import nbformat
 import numpy as np
 import pytest
 import requests
+import urllib3
 from nbclient import NotebookClient
 
 from jupyter_sigplot.sigplot import Plot
@@ -346,11 +348,13 @@ def test_path_resolvers(cwd, monkeypatch):
 @pytest.fixture(scope='module')
 def server():
     """The URL of a web server, most of whose pages have something wrong"""
+    compressed = gzip.compress(b'zip')
     pages = {
         # path               # status, length, body
         '/a/x.tmp':          (200, 6, b'from a'),
         '/b/x.tmp':          (200, 6, b'from b'),
         '/unsized/x.tmp':    (200, None, b'unsized'),
+        '/gzip/x.tmp':       (200, len(compressed), compressed),
         '/missing/x.tmp':    (404, 9, b'Not found'),
         '/cut-short/x.tmp':  (200, 999, b'cut sh'),
     }
@@ -361,6 +365,8 @@ def server():
             self.send_response(status)
             if length is not None:
                 self.send_header('Content-Length', length)
+            if body is compressed:
+                self.send_header('Content-Encoding', 'gzip')
             self.end_headers()
             self.wfile.write(body)
 
@@ -391,6 +397,13 @@ def test_download(server, cwd):
         assert plotted(plot) == [('x.tmp', b'mine')]
 
 
+def test_compressed_download(server, cwd):
+    """It's smaller than the server said, but that doesn't mean cut short"""
+    plot = Plot()
+    plot.overlay_href(server + '/gzip/x.tmp')
+    assert plotted(plot) == [('x.tmp', b'zip')]
+
+
 @pytest.mark.parametrize('options, saved', [
     ({}, []),
     ({'data_dir': pathlib.Path('new')}, ['new']),
@@ -404,7 +417,14 @@ def test_downloaded_file_can_be_plotted_by_name(server, cwd, options, saved):
 
 
 @pytest.mark.parametrize('page', ['missing', 'cut-short'])
-def test_failed_download(server, cwd, page):
+def test_failed_download(server, cwd, page, monkeypatch):
+    # Not even urllib3 notices that one's cut short before version 2
+    monkeypatch.setattr(
+        urllib3.HTTPResponse,
+        'enforce_content_length',
+        property(lambda _: False, lambda *_: None),
+        raising=False,
+    )
     existing = write(cwd / 'data' / 'x.tmp', b'good')
     plot = Plot(data_dir='data')
     with pytest.raises(requests.RequestException):

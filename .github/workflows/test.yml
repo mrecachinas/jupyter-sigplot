@@ -12,6 +12,13 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.14"]
+        resolution: [highest]
+        include:
+          # The oldest versions that pyproject.toml allows
+          - python-version: "3.9"
+            resolution: lowest-direct
+    env:
+      UV_RESOLUTION: ${{ matrix.resolution }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -19,6 +26,13 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Choose the oldest versions
+        if: matrix.resolution == 'lowest-direct'
+        # The date keeps new releases of what those depend on from breaking this
+        run: |
+          export UV_EXCLUDE_NEWER=2026-12-30
+          echo "UV_EXCLUDE_NEWER=$UV_EXCLUDE_NEWER" >> "$GITHUB_ENV"
+          uv lock
       - run: uv run --locked flake8 jupyter_sigplot test
       - run: uv run --locked pytest
       - name: Check that jupyter_sigplot/static is up to date

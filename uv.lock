@@ -1599,21 +1599,21 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "anywidget", specifier = ">=0.9.0" },
-    { name = "numpy" },
-    { name = "requests" },
+    { name = "anywidget", specifier = ">=0.9.10" },
+    { name = "numpy", specifier = ">=1.19.3" },
+    { name = "requests", specifier = ">=2.31" },
 ]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "coverage" },
-    { name = "flake8" },
-    { name = "jupyterlab" },
-    { name = "nbclient" },
-    { name = "nbformat" },
-    { name = "notebook" },
-    { name = "pytest" },
-    { name = "selenium" },
+    { name = "coverage", specifier = ">=7" },
+    { name = "flake8", specifier = ">=6" },
+    { name = "jupyterlab", specifier = ">=4.1" },
+    { name = "nbclient", specifier = ">=0.8" },
+    { name = "nbformat", specifier = ">=5.7" },
+    { name = "notebook", specifier = ">=7.1" },
+    { name = "pytest", specifier = ">=7" },
+    { name = "selenium", specifier = ">=4.11" },
 ]
 
 [[package]]

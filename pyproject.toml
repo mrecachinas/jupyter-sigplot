@@ -47,7 +47,11 @@ dev = [
     "coverage",
     "flake8",
     "jupyterlab",
+    "nbclient",
+    "nbformat",
+    "notebook",
     "pytest",
+    "selenium",
 ]
 
 [project.urls]
@@ -59,3 +63,4 @@ packages = ["jupyter_sigplot"]
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
+markers = ["browser: drives Jupyter in Chrome"]

@@ -46,6 +46,24 @@ Usage
     # Change plot settings
     plot.change_settings({"autol": 500})
 
+The arguments are those of the methods of the same names in SigPlot, so options
+go in dictionaries: ``plot.overlay_array(data, {"xdelta": 0.5}, {"name": "x"})``.
+Two-dimensional arrays are drawn as rasters, and complex ones as complex data.
+Files have to be type 1000 or 2000 BLUE files, or uncompressed MATLAB ones.
+
+Good to know:
+
+* Click a plot to use SigPlot's keyboard shortcuts, such as ``m`` for its menu.
+  Until then, keys go to the notebook.
+* ``Plot(layout={"height": "600px"})`` makes a taller plot.
+* Remote files are downloaded by the kernel, and can then be plotted again by
+  name. They last until the kernel exits, or for good in ``Plot(data_dir="...")``.
+* Once a plot has been drawn, a picture of it is saved with the notebook. You'll
+  see that when there's no kernel to draw it: in a PDF, for example, or the next
+  time you open the notebook.
+* The kernel keeps the data in case it has to draw the plot again. If there's a
+  lot of it, ``plot.close()`` frees it and leaves the picture.
+
 Development Installation
 ------------------------
 
@@ -57,20 +75,21 @@ Clone the repository::
     $ git clone https://github.com/LGSInnovations/jupyter-sigplot.git
     $ cd jupyter-sigplot
 
-Build the JavaScript bundle::
-
-    $ cd js
-    $ npm install
-    $ npm run build
-    $ cd ..
-
 Install the Python package in editable mode with dev dependencies::
 
     $ uv sync --group dev
 
-Run the tests::
+Run the tests. Those in ``test/test_browser.py`` run notebooks in Chrome, and
+``-m "not browser"`` leaves them out::
 
     $ uv run pytest
+
+After changing ``js/src``, build the JavaScript bundle and commit it too::
+
+    $ cd js
+    $ npm ci
+    $ npm run build
+    $ cd ..
 
 Launch JupyterLab::
 

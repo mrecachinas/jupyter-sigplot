@@ -61,6 +61,9 @@ Repository = "https://github.com/LGSInnovations/jupyter-sigplot"
 [tool.hatch.build.targets.wheel]
 packages = ["jupyter_sigplot"]
 
+[tool.hatch.build.targets.sdist]
+exclude = ["/docs"]
+
 [tool.pytest.ini_options]
 testpaths = ["test"]
 markers = ["browser: drives Jupyter in Chrome"]

@@ -1,27 +1,19 @@
-To release a new version of jupyter_sigplot on PyPI:
+To release a new version of jupyter-sigplot on PyPI:
 
-Update _version.py (set release version, remove 'dev')
-git add the _version.py file and git commit::
+Update the version in both ``pyproject.toml`` and
+``jupyter_sigplot/_version.py``, and make sure that the JavaScript bundle, which
+is part of the package, is up to date::
 
-    $ python setup.py sdist upload
-    $ python setup.py bdist_wheel upload
+    $ uv lock
+    $ (cd js && npm ci && npm run build)
+    $ uv run pytest
+    $ git commit -a
+
+Then build it, publish it and tag it::
+
+    $ rm -rf dist
+    $ uv build
+    $ uv publish
     $ git tag -a X.X.X -m 'comment'
-
-Update _version.py (add 'dev' and increment minor)::
-
-    $ git add
-    $ git commit
     $ git push origin master
     $ git push --tags
-
-To release a new version of jupyter_sigplot on NPM::
-
-    $ # clean out the `dist` and `node_modules` directories
-    $ git clean -fdx
-    $ npm install
-    $ npm publish
-
-Alternatively, ``pip install twine`` and then run::
-
-    $ python setup.py sdist
-    $ twine upload dist/*

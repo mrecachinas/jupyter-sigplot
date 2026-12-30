@@ -3,10 +3,13 @@
 These need Chrome. Leave them out with ``pytest -m "not browser"``.
 """
 import base64
+import functools
+import http.server
 import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 import nbformat
@@ -21,6 +24,11 @@ from browserutil import Jupyter, Notebook, start_chrome, wait_until
 pytestmark = pytest.mark.browser
 
 EXAMPLE = pathlib.Path(__file__).parents[1] / "example"
+# The example downloads its data from here, as Binder blocks most other sites
+EXAMPLE_DATA_URL = (
+    "https://raw.githubusercontent.com/spectriclabs/jupyter-sigplot/HEAD/"
+    "example/data"
+)
 
 # What SciPy saves for {"x": [1, 2, 3]}, without compression
 MAT_FILE = b"MATLAB 5.0 MAT-file".ljust(124) + base64.b64decode(
@@ -206,6 +214,42 @@ def test_plots_on_a_page_that_uses_requirejs(notebook):
     """)
     notebook.run("Plot().overlay_array([1, 2, 3])")
     notebook.plots(1)
+
+
+@pytest.fixture
+def local_data_url():
+    """Has the example's data too, for use without the internet"""
+    handler = functools.partial(
+        http.server.SimpleHTTPRequestHandler, directory=EXAMPLE / "data"
+    )
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield "http://127.0.0.1:%d" % server.server_port
+        server.shutdown()
+
+
+def test_example_notebook_works(browser, jupyter, local_data_url):
+    path = EXAMPLE / "JupyterSigplot.ipynb"
+    assert EXAMPLE_DATA_URL in path.read_text(encoding="utf-8")
+    example = nbformat.read(path, as_version=4)
+    for cell in example.cells:
+        cell.source = cell.source.replace(EXAMPLE_DATA_URL, local_data_url)
+    notebook = Notebook(browser, jupyter, example)
+    notebook.command("notebook:run-all-cells")
+
+    def layer_counts():
+        return browser.execute_script(
+            "return shownPlots().map((plot) => plot._Gx.lyr.length)"
+        )
+
+    expected = [2, 1, 2, 3, 1, 1, 1, 1, 2]
+    wait_until(
+        lambda: layer_counts() == expected,
+        lambda: f"its plots have {layer_counts()} layers",
+    )
+    notebook.close()
+    # For those who only read it, on GitHub for example
+    assert len(pictures_in(example)) == len(expected)
 
 
 ###########################################################################

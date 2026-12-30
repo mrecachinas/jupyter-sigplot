@@ -57,8 +57,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/LGSInnovations/jupyter-sigplot"
-Repository = "https://github.com/LGSInnovations/jupyter-sigplot"
+Homepage = "https://github.com/spectriclabs/jupyter-sigplot"
+Repository = "https://github.com/spectriclabs/jupyter-sigplot"
 
 [tool.hatch.build.targets.wheel]
 packages = ["jupyter_sigplot"]

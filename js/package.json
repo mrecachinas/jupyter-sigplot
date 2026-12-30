@@ -4,7 +4,7 @@
   "private": true,
   "description": "Sigplot widget for Jupyter (anywidget)",
   "scripts": {
-    "build": "esbuild src/widget.js --bundle --format=esm --outfile=../jupyter_sigplot/static/widget.js"
+    "build": "esbuild src/widget.js --bundle --minify --format=esm --define:define=undefined --outfile=../jupyter_sigplot/static/widget.js"
   },
   "devDependencies": {
     "esbuild": "^0.24.0"

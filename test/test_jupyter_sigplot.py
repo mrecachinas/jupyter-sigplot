@@ -1,11 +1,32 @@
+import base64
+import http.server
 import os
-
-import numpy as np
-import pytest
+import pathlib
+import threading
+import weakref
 from unittest.mock import patch
 
-from jupyter_sigplot.sigplot import Plot  # noqa: E402
-from testutil import EnvironmentVariable  # noqa: E402
+import nbformat
+import numpy as np
+import pytest
+import requests
+from nbclient import NotebookClient
+
+from jupyter_sigplot.sigplot import Plot
+from testutil import EnvironmentVariable
+
+
+def plotted(plot):
+    """What the client is told to plot: the name, if any, and the data"""
+    state = plot.get_state()
+    return [
+        (command.get('name'), bytes(state[command['data']]))
+        for command in state['_commands']
+    ]
+
+
+def float32s(*values):
+    return np.array(values, dtype=np.float32).tobytes()
 
 
 ###########################################################################
@@ -19,7 +40,7 @@ def test_empty_object():
     assert plot.data_dir == ''
     assert plot.path_resolvers == []
     # traitlets
-    assert plot.command_and_arguments == {}
+    assert plot._commands == []
     assert plot.plot_options == {}
     assert plot.progress == 0.0
     assert not plot.done
@@ -39,10 +60,22 @@ def test_non_empty_object():
     assert plot.path_resolvers == path_resolvers
 
     # traitlets
-    assert plot.command_and_arguments == {}
+    assert plot._commands == []
     assert plot.plot_options == options
     assert plot.progress == 0.0
     assert not plot.done
+
+
+def test_options_are_copied():
+    colors = {'fg': 'black'}
+    plot = Plot(colors=colors)
+    colors['fg'] = 'red'
+    assert plot.plot_options == {'colors': {'fg': 'black'}}
+
+
+def test_positional_options_are_rejected():
+    with pytest.raises(TypeError):
+        Plot({'autol': 1000})
 
 
 def test_available_commands():
@@ -53,6 +86,8 @@ def test_available_commands():
         'overlay_array',
     ]
     assert plot.available_commands == available_commands
+    # For tab completion
+    assert set(available_commands) <= set(dir(plot))
 
 
 ###########################################################################
@@ -64,10 +99,33 @@ def test_getattr_change_settings():
     plot = Plot()
     options = {'autol': 1000}
     plot.change_settings(options)
-    assert plot.command_and_arguments == {
-        'command': 'change_settings',
-        'arguments': [options]
-    }
+    assert plot._commands == [
+        {'command': 'change_settings', 'arguments': [options]}
+    ]
+
+
+def test_keyword_arguments_are_rejected():
+    """SigPlot has none, so they used to be ignored"""
+    with pytest.raises(TypeError):
+        Plot().change_settings(autol=1000)
+
+
+def test_overlay_href_options_in_the_wrong_place(tmp_path):
+    """SigPlot takes a callback there, so they used to be ignored"""
+    with pytest.raises(TypeError):
+        Plot().overlay_href(tmp_path / 'x.tmp', {'name': 'x'})
+
+
+def test_unusable_argument_does_not_break_the_plot():
+    plot = Plot()
+    with pytest.raises(TypeError):
+        plot.overlay_array([1, 2], None, {'name': object()})
+    with pytest.raises(ValueError):
+        plot.change_settings({'ymax': float('inf')})
+    plot.overlay_array([1, 2], None, {'framesize': np.int64(2)})
+    assert [command['arguments'] for command in plot._commands] == [
+        [{}, {'framesize': 2}]
+    ]
 
 
 def test_UPPERCASE_getattr_change_settings():
@@ -83,31 +141,11 @@ def test_attr_error():
         plot.foobar('blah')
 
 
-def test_overlay_array():
-    plot = Plot()
-    lst = [1, 2, 3]
-    plot.overlay_array(lst)
-    assert plot.command_and_arguments == {
-        'command': 'overlay_array',
-        'arguments': [memoryview(np.array(lst, dtype=np.float32))],
-    }
-
-
 def test_overlay_array_bad_type():
     plot = Plot()
     lst = ['foo', 'bar', 'baz']
     with pytest.raises(TypeError):
         plot.overlay_array(lst)
-
-
-def test_overlay_array_numpy():
-    plot = Plot()
-    lst = np.array([1, 2, 3])
-    plot.overlay_array(lst)
-    assert plot.command_and_arguments == {
-        'command': 'overlay_array',
-        'arguments': [memoryview(lst.astype(np.float32))],
-    }
 
 
 def test_overlay_array_numpy_bad_dtype():
@@ -117,19 +155,262 @@ def test_overlay_array_numpy_bad_dtype():
         plot.overlay_array(lst)
 
 
-@patch('builtins.open', create=True)
-@patch('jupyter_sigplot.sigplot.Plot.sync_command_and_arguments')
-def test_overlay_href(traitlet_set_mock, open_mock):
-    import io
-    open_mock.return_value.__enter__ = lambda s: io.BytesIO(b'\x00\x01')
-    open_mock.return_value.__exit__ = lambda s, *a: None
+def test_overlay_array_too_many_dimensions():
+    with pytest.raises(ValueError):
+        Plot().overlay_array(np.zeros((2, 2, 2)))
+
+
+def test_overlay_empty_array():
+    """SigPlot would fit the axes to it"""
     plot = Plot()
-    plot.overlay_href('bar|baz')
-    assert traitlet_set_mock.call_count == 2
-    for call_args in traitlet_set_mock.call_args_list:
-        assert call_args[0][0]['command'] == 'overlay_href'
-        assert len(call_args[0][0]['arguments']) == 1
-        assert call_args[0][0]['arguments'][0] in ('bar', 'baz')
+    plot.overlay_array([])
+    assert plot._commands == []
+
+
+def test_overlay_array_is_a_copy():
+    data = np.array([1, 2, 3], dtype=np.float32)
+    options = {'name': 'before'}
+    plot = Plot()
+    plot.overlay_array(data, None, options)
+    data[:] = 0
+    options['name'] = 'after'
+    assert plotted(plot) == [(None, float32s(1, 2, 3))]
+    assert plot._commands[0]['arguments'] == [{}, {'name': 'before'}]
+
+
+###########################################################################
+# Getting commands to the client
+###########################################################################
+
+
+def record_messages(plot):
+    """A list that will fill up with what's sent to the client"""
+    messages = []
+    plot._send = lambda msg, buffers=None: messages.append((msg, buffers))
+    return messages
+
+
+@pytest.mark.parametrize('batch', [
+    None, 'hold_sync', 'hold_trait_notifications'
+])
+def test_every_command_is_sent_and_its_data_only_once(batch):
+    plot = Plot()
+    messages = record_messages(plot)
+
+    def overlay():
+        plot.overlay_array([1, 2])
+        plot.overlay_array([1, 2])
+        plot.overlay_array([3, 4])
+
+    if batch:
+        with getattr(plot, batch)():
+            overlay()
+    else:
+        overlay()
+
+    received = {}
+    for message, buffers in messages:
+        received.update(message['state'])
+        for (name,), data in zip(message['buffer_paths'], buffers):
+            assert name not in received
+            received[name] = bytes(data)
+        for command in message['state'].get('_commands', []):
+            assert command['data'] in received
+    assert [
+        received[command['data']] for command in received['_commands']
+    ] == [float32s(1, 2), float32s(1, 2), float32s(3, 4)]
+
+
+def test_close_frees_the_data():
+    plot = Plot()
+    plot.overlay_array([1, 2])
+    plot.overlay_array([3, 4])
+    arrays = [weakref.ref(data.obj) for data in plot._data.values()]
+    messages = record_messages(plot)
+    plot.close()
+    assert [array() for array in arrays] == [None, None]
+    # The client's copies too
+    assert [
+        (message['buffer_paths'], buffers)
+        for message, buffers in messages if buffers
+    ] == [([['_data_0']], [b'']), ([['_data_1']], [b''])]
+    with pytest.raises(RuntimeError):
+        plot.overlay_array([5, 6])
+
+
+def test_executed_notebook_has_every_command():
+    """nbconvert --execute pieces the state together from the messages"""
+    notebook = nbformat.v4.new_notebook(cells=[nbformat.v4.new_code_cell(
+        'from jupyter_sigplot import Plot\n'
+        'plot = Plot()\n'
+        'plot.overlay_array([1, 2])\n'
+        'plot.change_settings({"grid": False})\n'
+        'plot.overlay_array([3, 4])'
+    )])
+    NotebookClient(notebook).execute()
+    [plot] = [
+        widget
+        for widget in notebook.metadata.widgets[
+            'application/vnd.jupyter.widget-state+json'
+        ].state.values()
+        if widget.model_module == 'anywidget'
+    ]
+    data = {
+        buffer['path'][0]: base64.b64decode(buffer['data'])
+        for buffer in plot.buffers
+    }
+    assert [
+        (command.command, data.get(command.get('data')))
+        for command in plot.state._commands
+    ] == [
+        ('overlay_array', float32s(1, 2)),
+        ('change_settings', None),
+        ('overlay_array', float32s(3, 4)),
+    ]
+
+
+###########################################################################
+# Files
+###########################################################################
+
+
+@pytest.fixture
+def cwd(tmp_path, monkeypatch):
+    """An empty directory to work in"""
+    path = tmp_path / 'cwd'
+    path.mkdir()
+    monkeypatch.chdir(path)
+    return path
+
+
+def write(path, data):
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_overlay_href_uses_the_file_it_is_given(cwd):
+    """Even if it has plotted another by that name, or itself before"""
+    write(cwd / 'a' / 'x.tmp', b'a')
+    b = write(cwd.parent / 'b' / 'x.tmp', b'b')
+    plot = Plot()
+    plot.overlay_href('a/x.tmp|../b/x.tmp')
+    plot.overlay_href(b)
+    b.write_bytes(b'changed')
+    plot.overlay_href(str(b))
+    assert plotted(plot) == [
+        ('x.tmp', b'a'),
+        ('x.tmp', b'b'),
+        ('x.tmp', b'b'),
+        ('x.tmp', b'changed'),
+    ]
+    assert os.listdir(cwd) == ['a']
+
+
+def test_overlay_href_missing_file(cwd):
+    with pytest.raises(FileNotFoundError):
+        Plot().overlay_href('http.tmp')
+
+
+def test_data_dir(cwd):
+    write(cwd / 'x.tmp', b'cwd')
+    write(cwd / 'y.tmp', b'cwd')
+    write(cwd / 'data' / 'x.tmp', b'data_dir')
+    plot = Plot(data_dir='data')
+    plot.overlay_href('x.tmp|y.tmp')
+    assert plotted(plot) == [('x.tmp', b'data_dir'), ('y.tmp', b'cwd')]
+
+
+def test_path_resolvers(cwd, monkeypatch):
+    write(cwd / 'class.tmp', b'class')
+    write(cwd / 'instance.tmp', b'instance')
+    monkeypatch.setattr(Plot, 'path_resolvers', [lambda path: 'class' + path])
+
+    plot = Plot()
+    plot.overlay_href('.tmp')
+    plot.path_resolvers = [lambda path: 'instance' + path]
+    plot.overlay_href('.tmp')
+    assert plotted(plot) == [('class.tmp', b'class'),
+                             ('instance.tmp', b'instance')]
+
+    plot = Plot(path_resolvers=[lambda path: 'instance' + path])
+    plot.overlay_href('.tmp')
+    assert plotted(plot) == [('instance.tmp', b'instance')]
+
+
+###########################################################################
+# Downloads
+###########################################################################
+
+
+@pytest.fixture(scope='module')
+def server():
+    """The URL of a web server, most of whose pages have something wrong"""
+    pages = {
+        # path               # status, length, body
+        '/a/x.tmp':          (200, 6, b'from a'),
+        '/b/x.tmp':          (200, 6, b'from b'),
+        '/unsized/x.tmp':    (200, None, b'unsized'),
+        '/missing/x.tmp':    (404, 9, b'Not found'),
+        '/cut-short/x.tmp':  (200, 999, b'cut sh'),
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            status, length, body = pages[self.path.split('?')[0]]
+            self.send_response(status)
+            if length is not None:
+                self.send_header('Content-Length', length)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler) as httpd:
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        yield 'http://127.0.0.1:%d' % httpd.server_port
+        httpd.shutdown()
+
+
+def test_download(server, cwd):
+    write(cwd / 'x.tmp', b'mine')
+    plot = Plot()
+    progress = []
+    plot.observe(lambda change: progress.append(change['new']), 'progress')
+    plot.overlay_href(server + '/a/x.tmp|' + server + '/b/x.tmp?y=/z')
+    plot.overlay_href(server + '/unsized/x.tmp')
+    assert plotted(plot) == [
+        ('x.tmp', b'from a'), ('x.tmp', b'from b'), ('x.tmp', b'unsized')
+    ]
+    assert progress == [1.0]
+    # They neither overwrite our own files nor get mistaken for them
+    assert (cwd / 'x.tmp').read_bytes() == b'mine'
+    for plot in Plot(), Plot(data_dir='data'):
+        plot.overlay_href('x.tmp')
+        assert plotted(plot) == [('x.tmp', b'mine')]
+
+
+@pytest.mark.parametrize('options, saved', [
+    ({}, []),
+    ({'data_dir': pathlib.Path('new')}, ['new']),
+])
+def test_downloaded_file_can_be_plotted_by_name(server, cwd, options, saved):
+    Plot(**options).overlay_href(server + '/a/x.tmp')
+    plot = Plot(**options)
+    plot.overlay_href('x.tmp')
+    assert plotted(plot) == [('x.tmp', b'from a')]
+    assert os.listdir(cwd) == saved
+
+
+@pytest.mark.parametrize('page', ['missing', 'cut-short'])
+def test_failed_download(server, cwd, page):
+    existing = write(cwd / 'data' / 'x.tmp', b'good')
+    plot = Plot(data_dir='data')
+    with pytest.raises(requests.RequestException):
+        plot.overlay_href('%s/%s/x.tmp' % (server, page))
+    assert plotted(plot) == []
+    assert existing.read_bytes() == b'good'
 
 
 ###########################################################################
@@ -164,7 +445,7 @@ def test_unravel_path_no_resolvers():
 
         for (input, expected) in cases:
             actual = _unravel_path(input)
-            assert(actual == expected)
+            assert actual == expected
 
 
 @patch('os.path.expanduser')  # noqa: C901
@@ -225,9 +506,9 @@ def test_unravel_path_resolvers(expandvars_mock, expanduser_mock):
         actual = _unravel_path('', resolvers)
         # Ensure that resolvers are called in the right sequence relative to
         # one another and relative to expandvars/expanduser
-        assert(call_list == expected_names)
+        assert call_list == expected_names
         # Ensure that resolvers are composed (output of rN is input of rN+1)
-        assert(actual == expected)
+        assert actual == expected
 
     # Check that we get an error when resolvers arg is not as expected
     for resolvers in [
@@ -271,6 +552,8 @@ def test_local_name_for_href_good_inputs():
         ('http://www.example.com/dat/foo.tmp',  'foo.tmp'),
         ('https://localhost/foo.tmp',           'foo.tmp'),
         ('https://localhost/dat/foo.tmp',       'foo.tmp'),
+        ('https://localhost/foo.tmp?a=b/c#d',   'foo.tmp'),
+        ('https://localhost',                   'download'),
     ]
     local_dirs = ['.', 'data', 'files/data', '/path/to/data', ]
 
@@ -278,7 +561,7 @@ def test_local_name_for_href_good_inputs():
         for (input, expected) in cases:
             actual = _local_name_for_href(input, ld)
             expected = os.path.join(ld, expected)
-            assert(actual == expected)
+            assert actual == expected
 
 
 def test_local_name_for_href_bad_inputs():
@@ -295,140 +578,6 @@ def test_local_name_for_href_bad_inputs():
 
     # TODO (sat 2018-11-19): Decide whether we want _local_name_for_href to
     # validate URLs more strictly; if so, add tests here.
-
-
-def test_local_name_for_file_local_good_inputs():
-    from jupyter_sigplot.sigplot import _local_name_for_file
-    cases = [
-        # input                     # expected output
-        ('foo.tmp',                 'foo.tmp'),
-        ('dat/foo.tmp',             'dat/foo.tmp'),
-    ]
-    local_dirs = ['.', 'data', 'files/data', '/path/to/data', ]
-
-    # None of these should require symlinks
-    for ld in local_dirs:
-        for (input, expected) in cases:
-            # This test could definitely be stronger. The current idea is just
-            # to ensure that some basic cases work right.
-            input = os.path.join(ld, input)
-
-            actual, is_local = _local_name_for_file(input, ld)
-            assert is_local
-            expected = os.path.join(ld, expected)
-            assert(actual == expected)
-
-
-def test_local_name_for_file_nonlocal_good_inputs():
-    from jupyter_sigplot.sigplot import _local_name_for_file
-    cases = [
-        # input                     # expected output
-        ('/data/foo.tmp',           'foo.tmp'),
-        ('../dat/foo.tmp',          'foo.tmp'),
-        ('../foo.tmp',              'foo.tmp'),
-        ('data/../../foo.tmp',      'foo.tmp'),
-    ]
-    local_dirs = ['.', 'data', 'files/data', '/path/to/data', ]
-
-    # All these should require symlinks
-    for ld in local_dirs:
-        for (input, expected) in cases:
-            actual, is_local = _local_name_for_file(input, ld)
-            assert not is_local
-            expected = os.path.join(ld, expected)
-            assert(actual == expected)
-
-
-def test_local_name_for_file_bad_inputs():
-    from jupyter_sigplot.sigplot import _local_name_for_file
-    cases = [
-        # fpath             local_dir       exception
-        ('foo.tmp',         None,           TypeError),
-        (None,              '.',            TypeError),
-        ('',                '.',            ValueError),
-    ]
-    for fpath, local_dir, etype in cases:
-        with pytest.raises(etype):
-            _local_name_for_file(fpath, local_dir)
-
-
-@patch('jupyter_sigplot.sigplot._unravel_path')
-def test_prepare_file_input_resolver(unravel_path_mock):
-    """
-    Ensure that resolvers get passed through from _prepare_file_input to
-    _unravel_path
-    """
-    from jupyter_sigplot.sigplot import _prepare_file_input
-
-    # Needed to avoid a type error internal to _prepare_file_input; value is
-    # unimportant, but type matters
-    unravel_path_mock.return_value = 'bar.tmp'
-
-    def one(f): pass
-
-    fname = 'foo.tmp'
-    for resolvers in [
-        [],
-        [one],
-    ]:
-        unravel_path_mock.reset_mock()
-        _prepare_file_input(fname, '', resolvers)
-        unravel_path_mock.assert_called_once_with(fname, resolvers=resolvers)
-
-
-def test_instance_level_resolver():
-    from jupyter_sigplot.sigplot import Plot
-    import tempfile, os
-
-    def to_tmpfile(path):
-        # Create a real temp file so open() works
-        tmp = os.path.join(tempfile.gettempdir(), 'sigplot_test.tmp')
-        with open(tmp, 'wb') as f:
-            f.write(b'\x00\x01')
-        return tmp
-
-    # Resolver specified in constructor
-    p = Plot(path_resolvers=[to_tmpfile])
-    p.overlay_href('baz')
-    assert p.path_resolvers == [to_tmpfile]
-    assert p.command_and_arguments['command'] == 'overlay_href'
-    assert p.command_and_arguments['arguments'][0] == 'sigplot_test.tmp'
-    assert p.href_data == b'\x00\x01'
-
-    # Resolver specified after construction
-    p = Plot()
-    p.path_resolvers = [to_tmpfile]
-    p.overlay_href('quux')
-    assert p.path_resolvers == [to_tmpfile]
-    assert p.command_and_arguments['command'] == 'overlay_href'
-    assert p.command_and_arguments['arguments'][0] == 'sigplot_test.tmp'
-
-    # Cleanup
-    os.remove(os.path.join(tempfile.gettempdir(), 'sigplot_test.tmp'))
-
-
-@patch('builtins.open', create=True)
-@patch('jupyter_sigplot.sigplot.Plot.sync_command_and_arguments')
-def test_class_level_resolver(traitlet_set_mock, open_mock):
-    from jupyter_sigplot.sigplot import Plot
-    import io
-
-    open_mock.return_value.__enter__ = lambda s: io.BytesIO(b'\x00\x01')
-    open_mock.return_value.__exit__ = lambda s, *a: None
-
-    def to_foo(_):
-        return 'foo'
-
-    Plot.path_resolvers = [to_foo]
-
-    # Resolver applied post constructor
-    p = Plot()
-    p.overlay_href('baz|quux.mat')
-    assert traitlet_set_mock.call_count == 2
-    for call_args in traitlet_set_mock.call_args_list:
-        assert call_args[0][0]['command'] == 'overlay_href'
-        assert len(call_args[0][0]['arguments']) == 1
-        assert call_args[0][0]['arguments'][0] == 'foo'
 
 
 def test_split_inputs():
@@ -455,71 +604,4 @@ def test_split_inputs():
     ]
     for (input, expected) in cases:
         actual = _split_inputs(input)
-        assert(actual == expected)
-
-
-@patch('jupyter_sigplot.sigplot._prepare_file_input')
-@patch('jupyter_sigplot.sigplot._prepare_http_input')
-def test_prepare_href_input(prepare_http_input_mock,
-                            prepare_file_input_mock):
-    from jupyter_sigplot.sigplot import _prepare_href_input
-
-    # The value is unimportant for this test
-    local_dir = None
-
-    def reset():
-        for m in (prepare_file_input_mock,
-                  prepare_http_input_mock,
-                  ):
-            m.reset_mock()
-
-    # empty input
-    _prepare_href_input('', None, local_dir)
-    prepare_http_input_mock.assert_not_called()
-    prepare_file_input_mock.assert_not_called()
-
-    # file only
-    reset()
-    _prepare_href_input('foo.tmp', local_dir)
-    prepare_http_input_mock.assert_not_called()
-    prepare_file_input_mock.assert_called_once_with('foo.tmp', local_dir, None)
-
-    # url only
-    reset()
-    _prepare_href_input('https://www.example.com/bar.tmp', local_dir)
-    prepare_http_input_mock.assert_called_once_with(
-        'https://www.example.com/bar.tmp',
-        local_dir,
-        progress=None
-    )
-    prepare_file_input_mock.assert_not_called()
-
-    # file and url
-    reset()
-    _prepare_href_input('foo.tmp|https://www.example.com/bar.tmp', local_dir)
-    prepare_http_input_mock.assert_called_once_with(
-        'https://www.example.com/bar.tmp',
-        local_dir,
-        progress=None
-    )
-    prepare_file_input_mock.assert_called_once_with('foo.tmp', local_dir, None)
-
-    # order independence
-    reset()
-    _prepare_href_input('https://www.example.com/bar.tmp|foo.tmp', local_dir)
-    prepare_http_input_mock.assert_called_once_with(
-        'https://www.example.com/bar.tmp',
-        local_dir,
-        progress=None
-    )
-    prepare_file_input_mock.assert_called_once_with('foo.tmp', local_dir, None)
-
-    # multiple of each
-    reset()
-    _prepare_href_input(
-        'https://www.example.com/bar.tmp| foo.tmp|baz.tmp|http://www.example.com/quux.tmp  | xyzzy.prm',  # noqa: E501
-        local_dir,
-        progress=None
-    )
-    assert prepare_http_input_mock.call_count == 2
-    assert prepare_file_input_mock.call_count == 3
+        assert actual == expected

@@ -1,42 +1,79 @@
+import base64
 import errno
+import functools
+import json
 import os
 import pathlib
+import tempfile
+import uuid
+from urllib.parse import urlsplit
 
 import anywidget
 import numpy as np
 import requests
 import traitlets
-from IPython.display import display
+from IPython import get_ipython
+from IPython.display import HTML, display
 
 
 class Plot(anywidget.AnyWidget):
-    """Jupyter widget wrapping the SigPlot plotting library."""
+    """Jupyter widget wrapping the SigPlot plotting library.
+
+    :param data_dir: Directory in which to look for files, and to keep
+                     downloads so that they can be plotted again by name.
+                     They replace any files there that have the same names.
+                     Without one, downloads last until the kernel exits.
+    :param path_resolvers: See ``_unravel_path``
+    :param layout: Size and position, e.g., ``{"height": "600px"}``, as for
+                   any other Jupyter widget
+    :param kwargs: Options for sigplot.js's ``sigplot.Plot``
+
+    The kernel keeps what it plots, to draw it again if the page is reloaded.
+    Call ``close()`` to free the memory when done with a large plot.
+    """
 
     _esm = pathlib.Path(__file__).parent / "static" / "widget.js"
     _css = """
-    .jupyter-sigplot-widget {
-        width: 100%;
-        min-height: 350px;
+    .jupyter-sigplot {
+        display: flex;
+        flex-direction: column;
+        height: 350px;
+    }
+    .jupyter-sigplot-plot {
+        flex: 1;
+        min-height: 0;
+        position: relative;
+    }
+    /* SigPlot's canvases would cover an ordinary outline */
+    .jupyter-sigplot-plot:focus::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        z-index: 2;
+        border: 2px solid var(--jp-brand-color1, #1976d2);
+        pointer-events: none;
     }
     """
 
-    command_and_arguments = traitlets.Dict().tag(sync=True)
-    href_data = traitlets.Bytes(b"").tag(sync=True)
     plot_options = traitlets.Dict().tag(sync=True)
     progress = traitlets.Float().tag(sync=True)
     done = traitlets.Bool(False).tag(sync=True)
-    _screenshot = traitlets.Bytes(b"").tag(sync=True)
+
+    # Everything asked of the plot so far, so that any view of it, whenever it
+    # is created, can catch up. The whole list is sent whenever it grows, so
+    # commands only have the name of their data, which is kept separately.
+    _commands = traitlets.List().tag(sync=True)
+    _data = traitlets.Dict()
+
+    # The HTML id of the plot's snapshot, or empty if it doesn't have one
+    _snapshot_id = traitlets.Unicode().tag(sync=True)
 
     path_resolvers = []
 
-    def __init__(self, *args, **kwargs):
-        super(Plot, self).__init__(**kwargs)
-
-        # Where to look for data, and where to cache/symlink remote resources
-        # that the server or client cannot access directly. Note that changing
-        # the kernel's current directory affects data_dir if it is set as a
-        # relative path.
-        self.data_dir = kwargs.pop('data_dir', '')
+    def __init__(self, **kwargs):
+        # Note that changing the kernel's current directory affects data_dir
+        # if it is set as a relative path.
+        self.data_dir = os.fspath(kwargs.pop('data_dir', ''))
 
         if 'path_resolvers' in kwargs:
             # Don't use pop()+default because we don't want to override class-
@@ -47,16 +84,57 @@ class Plot(anywidget.AnyWidget):
             # resolvers per Python semantics.
             self.path_resolvers = kwargs.pop('path_resolvers')
 
+        widget_options = {
+            name: kwargs.pop(name)
+            for name in ('layout', 'tabbable', 'tooltip')
+            if name in kwargs
+        }
+        # Widgets are blank without a kernel, so for the sake of saved and
+        # exported notebooks, follow the plot with a snapshot of it. Views hide
+        # the snapshot for as long as they are there to be seen themselves.
+        has_kernel = getattr(get_ipython(), 'kernel', None) is not None
+
         # Whatever's left is meant for sigplot.js's ``sigplot.Plot``
-        self.plot_options = kwargs
-
+        super().__init__(
+            plot_options=_as_sent(kwargs),
+            _snapshot_id='sigplot-' + uuid.uuid4().hex if has_kernel else '',
+            **widget_options,
+        )
         display(self)
+        if has_kernel:
+            self._snapshot = display(HTML(''), display_id=True)
+            self.on_msg(self._save_snapshot)
 
-    def _repr_mimebundle_(self, **kwargs):
-        data = super()._repr_mimebundle_(**kwargs)
-        if self._screenshot:
-            data["image/png"] = self._screenshot
-        return data
+    def _save_snapshot(self, _, content, buffers):
+        if content.get('type') != 'snapshot':
+            return
+        png = base64.b64encode(buffers[0]).decode()
+        self._snapshot.update({
+            'image/png': png,
+            'text/html': f'<img id="{self._snapshot_id}" alt="SigPlot plot"'
+                         f' src="data:image/png;base64,{png}">',
+        }, raw=True)
+
+    def close(self):
+        """Frees the memory that the plot takes up, leaving its snapshot"""
+        # JupyterLab hangs on to widgets that have been closed, so leave
+        # nothing in this one
+        for name in self._data:
+            self._data[name] = b''
+            self.send_state(name)
+        self._commands = []
+        super().close()
+        self._data = {}
+
+    def get_state(self, key=None, drop_defaults=False):
+        """Counts the data as part of the widget's state, one item at a time,
+        so that each is sent just once but is there for any later view"""
+        if isinstance(key, str) and key in self._data:
+            return {key: self._data[key]}
+        state = super().get_state(key, drop_defaults)
+        if key is None:
+            state.update(self._data)
+        return state
 
     def __getattr__(self, attr):
         """Enables a "thin-wrapper" around sigplot.Plot (JS)
@@ -79,16 +157,18 @@ class Plot(anywidget.AnyWidget):
             # that we've whitelisted in ``self.available_commands``,
             # send that command (``attr``) and the arguments
             # provded to the client to handle (via ``send_command``)
-            def wrapper(*args, **kwargs):
-                command = attr
-                arguments = args
-                self.send_command(command, list(arguments), **kwargs)
+            def wrapper(*args):
+                self.send_command(attr, list(args))
         else:
             # if ``attr`` is not an attribute of ``self``
             # AND does not exist on the client, throw the standard
             # ``AttributeError``
             raise AttributeError(attr)
         return wrapper
+
+    def __dir__(self):
+        """Includes the commands, for the sake of tab completion"""
+        return [*super().__dir__(), *self.available_commands]
 
     @property
     def available_commands(self):
@@ -99,7 +179,7 @@ class Plot(anywidget.AnyWidget):
             'overlay_array',
         ]
 
-    def send_command(self, command, arguments, **_):
+    def send_command(self, command, arguments):
         """Sends the Notebook client (JS) the SigPlot.js
         command and relevant arguments.
 
@@ -119,62 +199,153 @@ class Plot(anywidget.AnyWidget):
         # lower the command, just so we're normalized
         command = command.lower()
 
-        # we need to convert the array argument to numpy arrays
         if command == 'overlay_array':
-            array = np.array(arguments[0])
-            # make sure np.dtype is something sigplot can plot
-            if not np.issubdtype(array.dtype, np.number):
-                raise TypeError(
-                    'Array passed to overlay_array must be numeric type'
-                )
-            arguments[0] = memoryview(array.astype(np.float32))
-            # cause the sync to happen
-            self.sync_command_and_arguments({
-                "command": command,
-                "arguments": arguments,
-            })
+            self._overlay_array(*arguments)
         elif command == 'overlay_href':
-            href = arguments[0]
-            href_list = _prepare_href_input(
-                href,
-                self.data_dir,
-                self.progress,
-                self.path_resolvers
-            )
-            for href in href_list:
-                # Read the file contents and send as binary data
-                # so the JS side can create a Blob URL. This avoids
-                # depending on the Jupyter server's file-serving paths.
-                with open(href, 'rb') as f:
-                    file_bytes = f.read()
-
-                # Determine filename for sigplot header detection
-                filename = os.path.basename(href)
-
-                self.href_data = file_bytes
-                self.sync_command_and_arguments({
-                    "command": "overlay_href",
-                    "arguments": [filename] + list(arguments[1:]),
-                })
+            self._overlay_href(*arguments)
         else:
-            # cause the sync to happen
-            self.sync_command_and_arguments({
-                "command": command,
-                "arguments": arguments,
-            })
+            self._add_command(command, arguments)
 
-    def sync_command_and_arguments(self, command_and_arguments):
+    def _overlay_array(self, data, overrides=None, *layer_options):
         """
+        :param data: The points to plot, or the rows of a raster. An array with
+                     only one row or column is a line.
+        :type data: array_like
 
-        :param command_and_arguments:
-        :type command_and_arguments: dict
-        :return:
+        :param overrides: Header fields, e.g., ``{"xdelta": 0.5}``
+        :type overrides: Optional[dict]
         """
-        self.command_and_arguments = command_and_arguments
+        array = np.asarray(data)
+        # make sure np.dtype is something sigplot can plot
+        if not np.issubdtype(array.dtype, np.number):
+            raise TypeError(
+                'Array passed to overlay_array must be numeric type'
+            )
+        if array.ndim > 2:
+            raise ValueError(
+                'Array passed to overlay_array must have one or two '
+                'dimensions, not %d' % array.ndim
+            )
+
+        if not array.size:
+            # SigPlot would draw nothing, but still fit the axes to it, so that
+            # anything else that's plotted would be out of sight
+            return
+
+        overrides = dict(overrides or {})
+        if array.ndim == 2 and min(array.shape) > 1:
+            overrides.setdefault('subsize', array.shape[1])
+        dtype = np.float32
+        if np.iscomplexobj(array):
+            overrides.setdefault('format', 'CF')
+            dtype = np.complex64
+
+        # A copy, as the caller may go on to change the array
+        points = np.array(array, dtype=dtype, order='C').ravel()
+        self._add_command(
+            'overlay_array',
+            [overrides, *layer_options],
+            data=points.view(np.float32).data,
+        )
+
+    def _overlay_href(self, hrefs, callback=None, *options):
+        """
+        :param hrefs: One or more filesystem paths and/or
+                      URIs separated by '|'
+        :type hrefs: str or Path
+
+        :param callback: Always ``None``. It's where SigPlot expects a function
+                         to call after loading the file.
+        :type callback: None
+
+        :param options: Layer options, e.g., ``{"name": "x"}``, then header
+                        fields, e.g., ``{"xdelta": 0.5}``
+        """
+        if callback is not None:
+            raise TypeError(
+                'The second argument of overlay_href must be None. Options '
+                'come after it.'
+            )
+
+        # The kernel reads the file, wherever it is, because the client may not
+        # be able to: it doesn't share our filesystem and is subject to CORS
+        scratch_dir = _scratch_dir().name
+        for href in _split_inputs(hrefs):
+            if href.startswith(('http://', 'https://')):
+                path = _download(
+                    href,
+                    self.data_dir or scratch_dir,
+                    functools.partial(self.set_trait, 'progress'),
+                )
+            else:
+                path = _find_file(
+                    _unravel_path(href, self.path_resolvers),
+                    [self.data_dir, '', scratch_dir],
+                )
+            with open(path, 'rb') as f:
+                self._add_command(
+                    'overlay_href',
+                    options,
+                    data=f.read(),
+                    name=os.path.basename(path),
+                )
+
+    def _add_command(self, command, arguments, data=None, **details):
+        """Has every view of the plot, now and in future, run ``command``
+
+        :param command: Command for the ``sigplot.Plot`` JS object to run
+        :type command: str
+
+        :param arguments: What to pass it, apart from any ``data``
+        :type arguments: Iterable[Any]
+
+        :param data: Binary data to pass it
+        :type data: Optional[bytes-like]
+
+        :param details: Anything else the client needs to know
+        """
+        if self.comm is None:
+            raise RuntimeError('This plot has been closed')
+
+        entry = {
+            'command': command, 'arguments': _as_sent(arguments), **details
+        }
+        if data is not None:
+            # Goes first, so that it's there by the time the command is
+            entry['data'] = '_data_%d' % len(self._commands)
+            self._data[entry['data']] = data
+            self.send_state(entry['data'])
+        self._commands = [*self._commands, entry]
 
 
 # End of class SigPlot
 ###########################################################################
+
+
+def _as_sent(options):
+    """Makes the copy of ``options`` that the client will get. The caller can
+    go on to change the original, and finds out now if it can't be sent.
+
+    :param options: Settings for SigPlot, which may include NumPy values
+    :type options: Union[dict, list, tuple]
+
+    :rtype: Union[dict, list]
+    :raises TypeError: if there's something in it that JSON can't represent
+    :raises ValueError: if there's an infinity or NaN in it
+    """
+    def encode(value):
+        if isinstance(value, (np.generic, np.ndarray)):
+            return value.tolist()
+        raise TypeError('Cannot send %r to SigPlot' % (value,))
+
+    return json.loads(json.dumps(options, default=encode, allow_nan=False))
+
+
+@functools.cache
+def _scratch_dir():
+    """A place for downloads that is shared by all plots, and cleaned up when
+    the kernel exits"""
+    return tempfile.TemporaryDirectory(prefix='jupyter-sigplot-')
 
 
 def _require_dir(d):
@@ -226,7 +397,7 @@ def _local_name_for_href(url, local_dir):
     .. note:: Different ``url`` values may map to the same local path
     """
     # This function has no side effects, unlike its primary caller,
-    # _prepare_http_input . The goal is to make testing easier.
+    # _download . The goal is to make testing easier.
 
     if not isinstance(url, (str, bytes)):
         raise TypeError("url must be of type str (%r has type %s)" %
@@ -239,11 +410,7 @@ def _local_name_for_href(url, local_dir):
     if not url:
         raise ValueError("Path %r is not a valid filename" % url)
 
-    # TODO (sat 2018-11-07): Note that a URL with a query string
-    # will result in an odd filename. Better to split the URL
-    # more completely, perhaps with urlparse.urlsplit followed by
-    # this split on '/'
-    basename = url.split('/')[-1]
+    basename = urlsplit(url).path.split('/')[-1] or 'download'
 
     local_path = os.path.join(local_dir, basename)
     # TODO (sat 2018-11-07): Either deconflict this path, or
@@ -251,9 +418,8 @@ def _local_name_for_href(url, local_dir):
     return local_path
 
 
-def _prepare_http_input(url, local_dir, progress=None):
-    """Given a URI, fetch the named resource to a file in ``local_dir``,
-    to avoid CORS issues.
+def _download(url, local_dir, report_progress):
+    """Fetch the resource named by ``url`` to a file in ``local_dir``
 
     :param url: URL that we'll be downloading to some local directory
                 ``local_dir``
@@ -262,46 +428,30 @@ def _prepare_http_input(url, local_dir, progress=None):
     :param local_dir: Local directory to where URL will be downloaded
     :type local_dir: str
 
-    :param progress: Progress traitlet that will sync with the client
-    :type progress: Optional[traitlets.Float]
+    :param report_progress: Called with the fraction downloaded so far, if
+                            the server says how much there is
+    :type report_progress: function
 
-    :return: A filename in the local filesystem, under <local_dir>
+    :return: A filename in the local filesystem, under ``local_dir``
+    :rtype: str
+
+    :raises requests.RequestException: if the download fails, in which case
+                                       any existing file is left alone
     """
+    with requests.get(url, stream=True, timeout=30) as response:
+        response.raise_for_status()
+        total_size = int(response.headers.get('content-length', 0))
+        contents = bytearray()
+        for chunk in response.iter_content(1024 * 1024):
+            contents += chunk
+            if total_size:
+                # A compressed response can be larger than it said it was
+                report_progress(min(len(contents) / total_size, 1.0))
+
     _require_dir(local_dir)
-
-    # get where the ``url`` will be downloaded to under ``local_dir``
     local_fname = _local_name_for_href(url, local_dir)
-
-    # `stream=True` lets us stream over the response
-    r = requests.get(url, stream=True)
-
-    # get the total file size
-    total_size = int(r.headers.get('content-length', 0))
-
-    # we'll want to iterate over the file by chunks
-    block_size = 1024
-
-    # how much we've written locally (kernel-side)
-    wrote = 0
-
-    # "stream" the remote asset to ``local_file``
     with open(local_fname, 'wb') as f:
-        for data in r.iter_content(block_size):
-            # keep track of how much we've written
-            f.write(data)
-            wrote += len(data)
-
-            # update the ``progress`` traitlet, which
-            # we will handle on the client-side in some loading
-            # notification (e.g., loading bar via tqdm?, spinny wheel, etc.)
-            if progress is not None:
-                progress = wrote / total_size
-
-    # TODO: Make sure we do the right thing if ``local_dir`` is an
-    #       absolute path, doesn't exist, etc.
-    #
-    # The client side of the widget will automatically look for a path
-    # relative to ``local_dir``
+        f.write(contents)
     return local_fname
 
 
@@ -331,97 +481,24 @@ def _unravel_path(path, resolvers=None):
     return unraveled
 
 
-def _local_name_for_file(file_path, local_dir):
-    """Generate a name for the given file path under ``local_dir``.
+def _find_file(path, directories):
+    """Look for a file in each of ``directories`` in turn
 
-    :param file_path: File that will be renamed and placed under ``local_dir``
-    :type file_path: str
+    :param path: Path to the file. Expected to already be unraveled.
+    :type path: str or Path
 
-    :param local_dir: Directory where ``file_path`` will be placed
-    :type local_dir: str
+    :param directories: Directories that ``path`` may be relative to, where
+                        '' is the current one
+    :type directories: Iterable[str]
 
-    :return: tuple (path, is_local) where
-             ``path`` is a path starting at ``local_dir`` suitable for storing
-                    a link to, or the contents of, ``file_path``
-             ``is_local`` is a bool, true iff ``file_path`` is already a
-                    descendant of ``local_dir``
-    :rtype: Tuple[str, bool]
-
-    .. note:: Different ``fname`` values may map to the same local path
-    .. note:: Expects arguments to already be unraveled.
+    :return: Path to the first match or, if there isn't one, ``path``
+    :rtype: str or Path
     """
-    if not isinstance(file_path, (str, bytes)):
-        raise TypeError("fpath must be of type str (%r has type %s)" %
-                        (file_path, type(file_path)))
-
-    if not isinstance(local_dir, (str, bytes)):
-        raise TypeError("local_dir must be of type str (%r has type %s)" %
-                        (local_dir, type(local_dir)))
-
-    if not file_path:
-        raise ValueError("Path %r is not a valid filename" % file_path)
-
-    abs_file_path = os.path.realpath(file_path)
-    abs_local_dir = os.path.realpath(local_dir)
-
-    # A bit clunky but works okay for now
-    if abs_file_path.startswith(abs_local_dir):
-        is_local = True
-        local_relative_path = abs_file_path[len(abs_local_dir + os.path.sep):]
-    else:
-        is_local = False
-        local_relative_path = os.path.basename(abs_file_path)
-
-    return os.path.join(local_dir, local_relative_path), is_local
-
-
-def _prepare_file_input(orig_file_name, local_dir, resolvers=None):
-    """Given an arbitrary filename, determine whether that file is a child of
-    ``local_dir``. If not, create a symlink under ``local_dir`` that points
-    to the original file, so the Jupyter server can resolve it.
-
-    :param orig_file_name: Some arbitrary file that we want to put under
-                           ``local_dir``
-    :type orig_file_name: str
-
-    :param local_dir: The directory where we'll either check if
-                      ``orig_file_name`` exists under, or where we'll
-                      link ``orig_file_name``
-    :type local_dir: str
-
-    :param resolvers: sequence of callables to be applied, in order, to
-                      ``orig_file_name``. Could be used to normalize case,
-                      look up bare paths in system-specific search paths, etc.
-                      ``orig_file_name`` will have environment variables and
-                      user directories expanded before it is given to the
-                      first resolver.
-    :type resolvers: Optional[Sequence[function]]
-
-    :return: A filename in the local filesystem, under ``local_dir``
-    :rtype: str
-    """
-    input_path = _unravel_path(orig_file_name, resolvers=resolvers)
-
-    # TODO: Handle errors more thoroughly
-    #       * unable to make local path
-    #       * symlink already exists, to wrong target
-    #       * original file does not exist / has bad perms
-    _require_dir(local_dir)
-
-    # TODO (sat 2018-11-07): Do the right thing if ``local_dir`` is absolute
-    local_fname, is_local = _local_name_for_file(input_path, local_dir)
-    if not is_local:
-        try:
-            # Note that ``_unravel_path`` keeps relative names like ../foo.tmp
-            # will as is, only applying user specifications like ~someone,
-            # environment variables, and any explicit resolvers. This is
-            # intended to make links as human-comprehensible as possible.
-            os.symlink(input_path, local_fname)
-        except OSError as e:
-            if e.errno != errno.EEXIST:
-                raise
-
-    return local_fname
+    for directory in directories:
+        candidate = os.path.join(directory, path)
+        if os.path.exists(candidate):
+            return candidate
+    return path
 
 
 def _split_inputs(orig_inputs):
@@ -433,7 +510,7 @@ def _split_inputs(orig_inputs):
 
     :param orig_inputs: One or more filesystem paths and/or
                         URIs separated by '|'
-    :type orig_inputs: str
+    :type orig_inputs: str or Path
 
     :return: List of the individual inputs specified in ``orig_inputs``
     :rtype: list(str)
@@ -445,45 +522,6 @@ def _split_inputs(orig_inputs):
     """
     # (sat 2018-11-19): If we want to support direct list inputs, this is the
     # place to handle that.
-    return [ii.strip() for ii in orig_inputs.split('|') if ii.strip()]
-
-
-def _prepare_href_input(orig_inputs, local_dir, progress=None, resolvers=None):
-    """Given an input specification containing one or more filesystem paths and
-    URIs separated by '|', prepare each one according to its type.
-
-    :param orig_inputs: One or more filesystem paths
-                        and/or URIs separated by '|'
-    :type orig_inputs: str
-
-    :param local_dir: Directory where the ``orig_inputs`` will end up
-    :type local_dir: Optional[str]
-
-    :param progress: Optional progress traitlet to provide
-                     feedback to the client
-    :type progress: Optional[traitlets.Float]
-
-    :param resolvers: sequence of callables to be applied, in order, to
-                      ``orig_file_name``. Could be used to normalize case,
-                      look up bare paths in system-specific search paths, etc.
-                      ``orig_file_name`` will have environment variables and
-                      user directories expanded before it is given to the
-                      first resolver.
-    :type resolvers: Optional[Sequence[function]]
-
-    :return: A list of filenames in the local filesystem, under ``local_dir``
-    :rtype: list(str)
-    """
-    prepared = []
-
-    for oi in _split_inputs(orig_inputs):
-        if oi.startswith("http"):
-            pi = _prepare_http_input(oi, local_dir, progress=progress)
-        else:
-            # TODO: This `resolvers` argument  feels like a bad factoring,
-            #       since only one branch uses it; may want to move
-            #       _prepare_href_input to a class member or else replace
-            #       with a split+dispatch idiom at the point of call.
-            pi = _prepare_file_input(oi, local_dir, resolvers)
-        prepared.append(pi)
-    return prepared
+    return [
+        ii.strip() for ii in os.fspath(orig_inputs).split('|') if ii.strip()
+    ]
